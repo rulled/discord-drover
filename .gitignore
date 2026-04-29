@@ -1,0 +1,11 @@
+out/
+release/
+*.exe
+*.dll
+*.obj
+*.lib
+*.exp
+*.zip
+embedded_version_dll.h
+drover.ini
+drover.log
