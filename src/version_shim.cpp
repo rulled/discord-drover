@@ -16,16 +16,28 @@
 
 #include "MinHook.h"
 
+#ifdef DROVER_EMBED_FAKE_QUIC
+#include "embedded_fake_quic.h"
+#endif
+
 static HMODULE g_originalVersion = nullptr;
 static std::wstring g_proxy = L"http://127.0.0.1:10808";
-static std::string g_udpBypass = "quic-initial";
+static std::wstring g_proxyForChrome = L"http://127.0.0.1:10808";
+static std::string g_proxyAuthHeader;
+static std::string g_udpBypass = "fake-quic";
+static int g_udpFakeRepeats = 6;
+static std::string g_udpFakeFile = "fake.bin";
 static std::string g_socksHost = "127.0.0.1";
 static uint16_t g_socksPort = 10808;
+static std::wstring g_dllDir;
 static std::wstring g_commandLine;
 static std::mutex g_socketMutex;
 static std::mutex g_logMutex;
 static std::wstring g_logPath;
 static bool g_enableLog = false;
+static std::once_flag g_fakePayloadOnce;
+static std::vector<char> g_fakePayload;
+static std::string g_fakePayloadSource;
 
 struct SocketInfo {
     bool udp = false;
@@ -110,16 +122,50 @@ static std::wstring Widen(const std::string& value) {
     return result;
 }
 
+static std::string Base64Encode(const std::string& input) {
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string output;
+    int value = 0;
+    int bits = -6;
+    for (uint8_t c : input) {
+        value = (value << 8) + c;
+        bits += 8;
+        while (bits >= 0) {
+            output.push_back(alphabet[(value >> bits) & 0x3F]);
+            bits -= 6;
+        }
+    }
+    if (bits > -6) output.push_back(alphabet[((value << 8) >> (bits + 8)) & 0x3F]);
+    while (output.size() % 4) output.push_back('=');
+    return output;
+}
+
+static int ParseInt(const std::string& value, int fallback, int minValue, int maxValue) {
+    const int parsed = atoi(value.c_str());
+    if (parsed < minValue || parsed > maxValue) return fallback;
+    return parsed;
+}
+
 static void ParseProxyEndpoint(const std::string& value) {
     std::string endpoint = value;
+    std::string schemePrefix;
     const auto scheme = endpoint.find("://");
-    if (scheme != std::string::npos) endpoint = endpoint.substr(scheme + 3);
+    if (scheme != std::string::npos) {
+        schemePrefix = endpoint.substr(0, scheme + 3);
+        endpoint = endpoint.substr(scheme + 3);
+    }
 
     const auto slash = endpoint.find('/');
     if (slash != std::string::npos) endpoint = endpoint.substr(0, slash);
 
     const auto at = endpoint.find('@');
-    if (at != std::string::npos) endpoint = endpoint.substr(at + 1);
+    if (at != std::string::npos) {
+        const std::string auth = endpoint.substr(0, at);
+        endpoint = endpoint.substr(at + 1);
+        if (!auth.empty()) g_proxyAuthHeader = "Proxy-Authorization: Basic " + Base64Encode(auth);
+    }
+
+    g_proxyForChrome = Widen(schemePrefix + endpoint);
 
     const auto colon = endpoint.rfind(':');
     if (colon == std::string::npos) return;
@@ -136,10 +182,10 @@ static void ParseProxyEndpoint(const std::string& value) {
 }
 
 static void LoadConfig(HMODULE module) {
-    const auto dir = DllDirectory(module);
-    g_logPath = dir + L"drover.log";
+    g_dllDir = DllDirectory(module);
+    g_logPath = g_dllDir + L"drover.log";
 
-    std::ifstream file(dir + L"drover.ini");
+    std::ifstream file(g_dllDir + L"drover.ini");
     std::string line;
     while (std::getline(file, line)) {
         line = Trim(line);
@@ -153,11 +199,17 @@ static void LoadConfig(HMODULE module) {
         std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return (char)std::tolower(c); });
         std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return (char)std::tolower(c); });
 
-        if (key == "proxy" && !value.empty()) {
+        if (key == "proxy") {
             g_proxy = Widen(value);
-            ParseProxyEndpoint(value);
+            g_proxyForChrome = g_proxy;
+            g_proxyAuthHeader.clear();
+            if (!value.empty()) ParseProxyEndpoint(value);
         } else if (key == "udp-bypass" && !value.empty()) {
             g_udpBypass = value;
+        } else if (key == "udp-fake-repeats" && !value.empty()) {
+            g_udpFakeRepeats = ParseInt(value, 6, 1, 32);
+        } else if (key == "udp-fake-file" && !value.empty()) {
+            g_udpFakeFile = value;
         } else if (key == "log" && (value == "1" || value == "true" || value == "yes" || value == "on")) {
             g_enableLog = true;
         }
@@ -165,7 +217,7 @@ static void LoadConfig(HMODULE module) {
 
     if (g_enableLog) std::ofstream(g_logPath, std::ios::trunc) << "discord-drover cpp shim log\n";
 
-    Log("config proxy=%ls udp-bypass=%s socks=%s:%u", g_proxy.c_str(), g_udpBypass.c_str(), g_socksHost.c_str(), g_socksPort);
+    Log("config proxy=%ls udp-bypass=%s socks=%s:%u fake-repeats=%d", g_proxy.c_str(), g_udpBypass.c_str(), g_socksHost.c_str(), g_socksPort, g_udpFakeRepeats);
 }
 
 static bool IsUdpSocket(int type, int protocol) {
@@ -225,6 +277,32 @@ static bool GetRemote(SOCKET s, sockaddr_storage* addr, int* addrLen) {
 
 static bool IsSocksUdpMode() {
     return g_udpBypass == "socks5-udp" || g_udpBypass == "socks-udp";
+}
+
+static bool IsFakeQuicMode() {
+    return g_udpBypass == "fake-quic" || g_udpBypass == "quic-fake";
+}
+
+static int TargetPort(const sockaddr* addr, int len) {
+    if (!addr || len <= 0) return 0;
+    if (addr->sa_family == AF_INET && len >= static_cast<int>(sizeof(sockaddr_in))) {
+        return ntohs(reinterpret_cast<const sockaddr_in*>(addr)->sin_port);
+    }
+    if (addr->sa_family == AF_INET6 && len >= static_cast<int>(sizeof(sockaddr_in6))) {
+        return ntohs(reinterpret_cast<const sockaddr_in6*>(addr)->sin6_port);
+    }
+    return 0;
+}
+
+static bool IsDiscordMediaPort(int port) {
+    return (port >= 19294 && port <= 19344) || (port >= 50000 && port <= 50100);
+}
+
+static bool IsStunPacket(const char* buf, int len) {
+    if (!buf || len < 20) return false;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(buf);
+    if ((bytes[0] & 0xC0) != 0x00) return false;
+    return bytes[4] == 0x21 && bytes[5] == 0x12 && bytes[6] == 0xA4 && bytes[7] == 0x42;
 }
 
 static bool IsTrackedUdpSocket(SOCKET s) {
@@ -440,107 +518,73 @@ static bool IsDiscordIpDiscovery(const char* buf, int len) {
     return true;
 }
 
-static void SendLegacyBypass(SOCKET s, const sockaddr* to, int tolen) {
-    uint8_t payload = 0;
-    if (to) RealSendTo(s, reinterpret_cast<const char*>(&payload), 1, 0, to, tolen);
-    else RealSend(s, reinterpret_cast<const char*>(&payload), 1, 0);
-    payload = 1;
-    if (to) RealSendTo(s, reinterpret_cast<const char*>(&payload), 1, 0, to, tolen);
-    else RealSend(s, reinterpret_cast<const char*>(&payload), 1, 0);
-    Sleep(50);
+static const std::vector<char>& FakeQuicPayload() {
+    std::call_once(g_fakePayloadOnce, [] {
+        const std::wstring fileName = Widen(g_udpFakeFile.empty() ? std::string("fake.bin") : g_udpFakeFile);
+        const std::wstring path = g_dllDir + fileName;
+
+        std::ifstream file(path, std::ios::binary);
+        if (file) {
+            file.seekg(0, std::ios::end);
+            const std::streamoff size = file.tellg();
+            file.seekg(0, std::ios::beg);
+            if (size > 0 && size <= 1024 * 1024) {
+                g_fakePayload.resize(static_cast<size_t>(size));
+                file.read(g_fakePayload.data(), size);
+                if (file.good() || file.eof()) {
+                    g_fakePayloadSource = "file";
+                    Log("fake-quic payload=file size=%zu", g_fakePayload.size());
+                    return;
+                }
+                g_fakePayload.clear();
+            }
+        }
+
+#ifdef DROVER_EMBED_FAKE_QUIC
+        g_fakePayload.assign(reinterpret_cast<const char*>(kEmbeddedFakeQuic), reinterpret_cast<const char*>(kEmbeddedFakeQuic) + kEmbeddedFakeQuicSize);
+        g_fakePayloadSource = "embedded";
+        Log("fake-quic payload=embedded size=%zu", g_fakePayload.size());
+#else
+        g_fakePayloadSource = "missing";
+        Log("fake-quic payload missing file=%ls", path.c_str());
+#endif
+    });
+    return g_fakePayload;
 }
 
-static void SendDiscordZero16Bypass(SOCKET s, const sockaddr* to, int tolen, int repeats) {
-    uint8_t payload[16]{};
+static bool ShouldFakeQuic(const char* buf, int len, const sockaddr* to, int tolen, bool firstSend) {
+    if (!IsFakeQuicMode()) return false;
+    const int port = TargetPort(to, tolen);
+    if (IsDiscordIpDiscovery(buf, len)) return true;
+    if (IsDiscordMediaPort(port) && (firstSend || IsStunPacket(buf, len))) return true;
+    return false;
+}
+
+static void SendFakeQuicBypass(SOCKET s, const sockaddr* to, int tolen) {
+    const auto& payload = FakeQuicPayload();
+    if (payload.empty()) return;
+
+    const int repeats = g_udpFakeRepeats < 1 ? 1 : g_udpFakeRepeats;
     for (int i = 0; i < repeats; ++i) {
-        if (to) RealSendTo(s, reinterpret_cast<const char*>(payload), sizeof(payload), 0, to, tolen);
-        else RealSend(s, reinterpret_cast<const char*>(payload), sizeof(payload), 0);
+        if (to) RealSendTo(s, payload.data(), static_cast<int>(payload.size()), 0, to, tolen);
+        else RealSend(s, payload.data(), static_cast<int>(payload.size()), 0);
         if (i + 1 < repeats) Sleep(20);
     }
+    Log("fake-quic sent s=%llu target=%s repeats=%d size=%zu source=%s", static_cast<unsigned long long>(s), AddrToString(to, tolen).c_str(), repeats, payload.size(), g_fakePayloadSource.c_str());
     Sleep(50);
 }
 
-static void SendOneQuicInitialBypass(SOCKET s, const sockaddr* to, int tolen, uint8_t nonce) {
-    uint8_t packet[1200]{};
-    const uint64_t tick = GetTickCount64() + nonce * 0x10001ULL;
-    const uint16_t payloadLen = static_cast<uint16_t>(sizeof(packet) - 26);
-    const uint16_t encodedLen = static_cast<uint16_t>(0x4000 | payloadLen);
-
-    packet[0] = 0xC3;
-    packet[1] = 0x00;
-    packet[2] = 0x00;
-    packet[3] = 0x00;
-    packet[4] = 0x01;
-    packet[5] = 0x08;
-    for (int i = 0; i < 8; ++i) packet[6 + i] = static_cast<uint8_t>((tick >> ((i % 8) * 8)) ^ (0xA5 + i * 17));
-    packet[14] = 0x08;
-    for (int i = 0; i < 8; ++i) packet[15 + i] = static_cast<uint8_t>((tick >> (((7 - i) % 8) * 8)) ^ (0x5A + i * 13));
-    packet[23] = 0x00;
-    packet[24] = static_cast<uint8_t>(encodedLen >> 8);
-    packet[25] = static_cast<uint8_t>(encodedLen);
-    packet[26] = static_cast<uint8_t>(tick);
-    packet[27] = static_cast<uint8_t>(tick >> 8);
-    packet[28] = static_cast<uint8_t>(tick >> 16);
-    packet[29] = static_cast<uint8_t>(tick >> 24);
-    for (int i = 30; i < static_cast<int>(sizeof(packet)); ++i) packet[i] = static_cast<uint8_t>(i * 31 + tick);
-
-    if (to) RealSendTo(s, reinterpret_cast<const char*>(packet), sizeof(packet), 0, to, tolen);
-    else RealSend(s, reinterpret_cast<const char*>(packet), sizeof(packet), 0);
-}
-
-static void SendQuicInitialBypass(SOCKET s, const sockaddr* to, int tolen) {
-    SendOneQuicInitialBypass(s, to, tolen, 0);
-    Sleep(50);
-}
-
-static void SendQuicInitialBurstBypass(SOCKET s, const sockaddr* to, int tolen) {
-    SendOneQuicInitialBypass(s, to, tolen, 0);
-    Sleep(20);
-    SendOneQuicInitialBypass(s, to, tolen, 1);
-    Sleep(20);
-    SendOneQuicInitialBypass(s, to, tolen, 2);
-    Sleep(50);
-}
-
-static void SendUdpBypass(SOCKET s, const sockaddr* to, int tolen, int originalLen) {
-    if (g_udpBypass == "off") return;
-    if (IsSocksUdpMode()) return;
-    Log("udp bypass mode=%s s=%llu target=%s original-len=%d", g_udpBypass.c_str(), static_cast<unsigned long long>(s), AddrToString(to, tolen).c_str(), originalLen);
-    if (g_udpBypass == "legacy") {
-        if (originalLen == 74) SendLegacyBypass(s, to, tolen);
-        return;
-    }
-    if (g_udpBypass == "discord-zero16") {
-        if (originalLen == 74) SendDiscordZero16Bypass(s, to, tolen, 2);
-        return;
-    }
-    if (g_udpBypass == "discord-zero16-r5") {
-        if (originalLen == 74) SendDiscordZero16Bypass(s, to, tolen, 5);
-        return;
-    }
-    if (g_udpBypass == "discord-zero16-r10") {
-        if (originalLen == 74) SendDiscordZero16Bypass(s, to, tolen, 10);
-        return;
-    }
-    if (g_udpBypass == "quic-initial-burst") {
-        SendQuicInitialBurstBypass(s, to, tolen);
-        return;
-    }
-    SendQuicInitialBypass(s, to, tolen);
-}
-
-static void SendDiscordDiscoveryBypass(SOCKET s, const sockaddr* to, int tolen, int originalLen) {
-    if (g_udpBypass.rfind("discord-zero16", 0) != 0) return;
-
-    Log("discord discovery bypass mode=%s s=%llu target=%s original-len=%d", g_udpBypass.c_str(), static_cast<unsigned long long>(s), AddrToString(to, tolen).c_str(), originalLen);
-    SendUdpBypass(s, to, tolen, originalLen);
+static void SendFakeQuicIfNeeded(SOCKET s, const char* buf, int len, const sockaddr* to, int tolen, bool firstSend) {
+    if (!ShouldFakeQuic(buf, len, to, tolen, firstSend)) return;
+    Log("fake-quic bypass s=%llu target=%s original-len=%d first=%d", static_cast<unsigned long long>(s), AddrToString(to, tolen).c_str(), len, firstSend ? 1 : 0);
+    SendFakeQuicBypass(s, to, tolen);
 }
 
 static LPWSTR WINAPI MineGetCommandLineW() {
     const wchar_t* real = RealGetCommandLineW();
     g_commandLine = real ? real : L"";
-    if (!g_proxy.empty() && g_commandLine.find(L"--proxy-server=") == std::wstring::npos) {
-        g_commandLine += L" --proxy-server=" + g_proxy;
+    if (!g_proxyForChrome.empty() && g_commandLine.find(L"--proxy-server=") == std::wstring::npos) {
+        g_commandLine += L" --proxy-server=" + g_proxyForChrome;
     }
     return g_commandLine.data();
 }
@@ -553,6 +597,33 @@ static DWORD WINAPI MineGetEnvironmentVariableW(LPCWSTR name, LPWSTR buffer, DWO
         return static_cast<DWORD>(g_proxy.size());
     }
     return RealGetEnvironmentVariableW(name, buffer, size);
+}
+
+static bool AddHttpProxyAuthorizationHeader(LPWSABUF buffers, DWORD count) {
+    if (g_proxyAuthHeader.empty() || !buffers || count != 1 || !buffers[0].buf || buffers[0].len < 32) return false;
+
+    char* data = buffers[0].buf;
+    const size_t len = buffers[0].len;
+    const std::string_view packet(data, len);
+    if (packet.rfind("CONNECT ", 0) != 0) return false;
+    if (packet.find("\r\nProxy-Authorization: ") != std::string_view::npos) return false;
+
+    const size_t uaStart = packet.find("User-Agent:");
+    if (uaStart == std::string_view::npos) return false;
+    const size_t uaEnd = packet.find("\r\n", uaStart);
+    if (uaEnd == std::string_view::npos || uaEnd <= uaStart) return false;
+
+    const size_t uaLen = uaEnd - uaStart;
+    std::string injected = g_proxyAuthHeader;
+    if (injected.size() + 6 > uaLen) return false;
+
+    injected += "\r\nX: ";
+    injected += std::string(uaLen - injected.size(), 'X');
+    if (injected.size() != uaLen) return false;
+
+    memcpy(data + uaStart, injected.data(), injected.size());
+    Log("http proxy authorization injected");
+    return true;
 }
 
 static int SendViaSocksUdp(SOCKET s, const char* buf, int len, int flags, const sockaddr* to, int tolen, bool connected) {
@@ -673,13 +744,14 @@ static int WSAAPI MineSend(SOCKET s, const char* buf, int len, int flags) {
     sockaddr_storage remote{};
     int remoteLen = 0;
     const bool discordDiscovery = IsDiscordIpDiscovery(buf, len);
+    const bool firstSend = !discordDiscovery && ShouldBypass(s);
     if (discordDiscovery && GetRemote(s, &remote, &remoteLen)) {
-        SendDiscordDiscoveryBypass(s, reinterpret_cast<const sockaddr*>(&remote), remoteLen, len);
+        SendFakeQuicIfNeeded(s, buf, len, reinterpret_cast<const sockaddr*>(&remote), remoteLen, false);
     }
-    if (!discordDiscovery && ShouldBypass(s)) {
+    if (!discordDiscovery && firstSend) {
         const bool hasRemote = GetRemote(s, &remote, &remoteLen);
         Log("udp send first s=%llu len=%d hasRemote=%d", static_cast<unsigned long long>(s), len, hasRemote ? 1 : 0);
-        SendUdpBypass(s, hasRemote ? reinterpret_cast<const sockaddr*>(&remote) : nullptr, remoteLen, len);
+        if (hasRemote) SendFakeQuicIfNeeded(s, buf, len, reinterpret_cast<const sockaddr*>(&remote), remoteLen, true);
     }
     if (IsSocksUdpMode() && IsTrackedUdpSocket(s)) {
         const int rc = SendViaSocksUdp(s, buf, len, flags, nullptr, 0, true);
@@ -689,16 +761,19 @@ static int WSAAPI MineSend(SOCKET s, const char* buf, int len, int flags) {
 }
 
 static int WSAAPI MineWSASend(SOCKET s, LPWSABUF buffers, DWORD count, LPDWORD sent, DWORD flags, LPWSAOVERLAPPED ov, LPWSAOVERLAPPED_COMPLETION_ROUTINE cb) {
+    AddHttpProxyAuthorizationHeader(buffers, count);
+
     sockaddr_storage remote{};
     int remoteLen = 0;
     const bool discordDiscovery = buffers && count > 0 && IsDiscordIpDiscovery(buffers[0].buf, static_cast<int>(buffers[0].len));
+    const bool firstSend = !discordDiscovery && buffers && count > 0 && ShouldBypass(s);
     if (discordDiscovery && GetRemote(s, &remote, &remoteLen)) {
-        SendDiscordDiscoveryBypass(s, reinterpret_cast<const sockaddr*>(&remote), remoteLen, static_cast<int>(buffers[0].len));
+        SendFakeQuicIfNeeded(s, buffers[0].buf, static_cast<int>(buffers[0].len), reinterpret_cast<const sockaddr*>(&remote), remoteLen, false);
     }
-    if (!discordDiscovery && buffers && count > 0 && ShouldBypass(s)) {
+    if (!discordDiscovery && buffers && count > 0 && firstSend) {
         const bool hasRemote = GetRemote(s, &remote, &remoteLen);
         Log("udp WSASend first s=%llu len=%lu hasRemote=%d", static_cast<unsigned long long>(s), buffers[0].len, hasRemote ? 1 : 0);
-        SendUdpBypass(s, hasRemote ? reinterpret_cast<const sockaddr*>(&remote) : nullptr, remoteLen, static_cast<int>(buffers[0].len));
+        if (hasRemote) SendFakeQuicIfNeeded(s, buffers[0].buf, static_cast<int>(buffers[0].len), reinterpret_cast<const sockaddr*>(&remote), remoteLen, true);
     }
     if (IsSocksUdpMode() && IsTrackedUdpSocket(s) && buffers && count > 0) {
         std::vector<char> payload;
@@ -720,12 +795,13 @@ static int WSAAPI MineWSASend(SOCKET s, LPWSABUF buffers, DWORD count, LPDWORD s
 
 static int WSAAPI MineSendTo(SOCKET s, const char* buf, int len, int flags, const sockaddr* to, int tolen) {
     const bool discordDiscovery = to && IsDiscordIpDiscovery(buf, len);
+    const bool firstSend = !discordDiscovery && to && ShouldBypass(s);
     if (discordDiscovery) {
-        SendDiscordDiscoveryBypass(s, to, tolen, len);
+        SendFakeQuicIfNeeded(s, buf, len, to, tolen, false);
     }
-    if (!discordDiscovery && to && ShouldBypass(s)) {
+    if (!discordDiscovery && to && firstSend) {
         Log("udp sendto first s=%llu len=%d target=%s", static_cast<unsigned long long>(s), len, AddrToString(to, tolen).c_str());
-        SendUdpBypass(s, to, tolen, len);
+        SendFakeQuicIfNeeded(s, buf, len, to, tolen, true);
     }
     if (IsSocksUdpMode() && IsTrackedUdpSocket(s) && to) {
         const int rc = SendViaSocksUdp(s, buf, len, flags, to, tolen, false);
@@ -736,12 +812,13 @@ static int WSAAPI MineSendTo(SOCKET s, const char* buf, int len, int flags, cons
 
 static int WSAAPI MineWSASendTo(SOCKET s, LPWSABUF buffers, DWORD count, LPDWORD sent, DWORD flags, const sockaddr* to, int tolen, LPWSAOVERLAPPED ov, LPWSAOVERLAPPED_COMPLETION_ROUTINE cb) {
     const bool discordDiscovery = to && buffers && count > 0 && IsDiscordIpDiscovery(buffers[0].buf, static_cast<int>(buffers[0].len));
+    const bool firstSend = !discordDiscovery && to && buffers && count > 0 && ShouldBypass(s);
     if (discordDiscovery) {
-        SendDiscordDiscoveryBypass(s, to, tolen, static_cast<int>(buffers[0].len));
+        SendFakeQuicIfNeeded(s, buffers[0].buf, static_cast<int>(buffers[0].len), to, tolen, false);
     }
-    if (!discordDiscovery && to && buffers && count > 0 && ShouldBypass(s)) {
+    if (!discordDiscovery && to && buffers && count > 0 && firstSend) {
         Log("udp WSASendTo first s=%llu len=%lu target=%s", static_cast<unsigned long long>(s), buffers[0].len, AddrToString(to, tolen).c_str());
-        SendUdpBypass(s, to, tolen, static_cast<int>(buffers[0].len));
+        SendFakeQuicIfNeeded(s, buffers[0].buf, static_cast<int>(buffers[0].len), to, tolen, true);
     }
     if (IsSocksUdpMode() && IsTrackedUdpSocket(s) && to && buffers && count > 0) {
         std::vector<char> payload;
