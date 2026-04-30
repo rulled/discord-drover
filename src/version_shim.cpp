@@ -70,6 +70,8 @@ static decltype(&recvfrom) RealRecvFrom = recvfrom;
 static decltype(&WSARecvFrom) RealWSARecvFrom = WSARecvFrom;
 static decltype(&closesocket) RealCloseSocket = closesocket;
 
+static DWORD WINAPI InitThread(LPVOID param);
+
 static std::wstring DllDirectory(HMODULE module) {
     wchar_t path[MAX_PATH]{};
     GetModuleFileNameW(module, path, MAX_PATH);
@@ -592,8 +594,10 @@ static LPWSTR WINAPI MineGetCommandLineW() {
 static DWORD WINAPI MineGetEnvironmentVariableW(LPCWSTR name, LPWSTR buffer, DWORD size) {
     std::wstring key = name ? name : L"";
     std::transform(key.begin(), key.end(), key.begin(), [](wchar_t c) { return (wchar_t)towlower(c); });
-    if (!g_proxy.empty() && (key == L"http_proxy" || key == L"https_proxy" || key == L"HTTP_PROXY" || key == L"HTTPS_PROXY")) {
-        if (buffer && size > 0) lstrcpynW(buffer, g_proxy.c_str(), size);
+    if (!g_proxy.empty() && (key == L"http_proxy" || key == L"https_proxy")) {
+        const DWORD required = static_cast<DWORD>(g_proxy.size() + 1);
+        if (!buffer || size < required) return required;
+        memcpy(buffer, g_proxy.c_str(), required * sizeof(wchar_t));
         return static_cast<DWORD>(g_proxy.size());
     }
     return RealGetEnvironmentVariableW(name, buffer, size);
@@ -899,6 +903,23 @@ static void Hook() {
     Log("hooks installed");
 }
 
+static void WriteInitError(HMODULE module, const char* message) {
+    const std::wstring path = DllDirectory(module) + L"drover-error.log";
+    std::ofstream file(path, std::ios::app);
+    if (file) file << message << '\n';
+}
+
+static DWORD WINAPI InitThread(LPVOID param) {
+    const auto module = reinterpret_cast<HMODULE>(param);
+    __try {
+        LoadConfig(module);
+        Hook();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        WriteInitError(module, "init failed with structured exception");
+    }
+    return 0;
+}
+
 static FARPROC Original(const char* name) {
     return g_originalVersion ? GetProcAddress(g_originalVersion, name) : nullptr;
 }
@@ -932,8 +953,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         GetSystemDirectoryW(systemDir, MAX_PATH);
         std::wstring original = std::wstring(systemDir) + L"\\version.dll";
         g_originalVersion = LoadLibraryW(original.c_str());
-        LoadConfig(module);
-        Hook();
+        HANDLE thread = CreateThread(nullptr, 0, InitThread, module, 0, nullptr);
+        if (thread) CloseHandle(thread);
     } else if (reason == DLL_PROCESS_DETACH) {
         MH_Uninitialize();
         if (g_originalVersion) FreeLibrary(g_originalVersion);
